@@ -1,5 +1,6 @@
 import os
 import re
+import sqlite3
 import threading
 import time
 import requests
@@ -12,6 +13,7 @@ API_KEY = os.getenv("GRIZZLY_API_KEY", "").strip()
 BASE_URL = os.getenv(
     "SMS_API_URL", "https://api.grizzlysms.com/stubs/handler_api.php"
 ).strip()
+DB_PATH = os.getenv("DB_PATH", "bot_data.db").strip()
 
 if not BOT_TOKEN:
     raise RuntimeError("TELEGRAM_BOT_TOKEN ortam değişkeni tanımlı değil.")
@@ -19,8 +21,7 @@ if not API_KEY:
     raise RuntimeError("GRIZZLY_API_KEY ortam değişkeni tanımlı değil.")
 
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
-user_balances = {}
-balances_lock = threading.Lock()
+db_lock = threading.Lock()
 
 SERVICES = {
     "ig": {"name": "📸 Instagram"},
@@ -36,6 +37,147 @@ COUNTRIES = {
 }
 
 STAR_PACKAGES = [150, 300, 600, 1000]
+
+
+def init_db():
+    db_dir = os.path.dirname(DB_PATH)
+    if db_dir:
+        os.makedirs(db_dir, exist_ok=True)
+    with db_lock:
+        conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+        try:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS users (
+                    user_id INTEGER PRIMARY KEY,
+                    balance INTEGER NOT NULL DEFAULT 0
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS orders (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    activation_id TEXT NOT NULL,
+                    service TEXT NOT NULL,
+                    country TEXT NOT NULL,
+                    number TEXT NOT NULL,
+                    price INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'waiting',
+                    sms_code TEXT,
+                    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def ensure_user(uid: int):
+    with db_lock:
+        conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+        try:
+            conn.execute(
+                "INSERT OR IGNORE INTO users (user_id, balance) VALUES (?, 0)",
+                (uid,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def get_balance(uid: int) -> int:
+    with db_lock:
+        conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+        try:
+            row = conn.execute(
+                "SELECT balance FROM users WHERE user_id = ?",
+                (uid,),
+            ).fetchone()
+            return int(row[0]) if row else 0
+        finally:
+            conn.close()
+
+
+def change_balance(uid: int, delta: int) -> int:
+    with db_lock:
+        conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+        try:
+            conn.execute(
+                "INSERT OR IGNORE INTO users (user_id, balance) VALUES (?, 0)",
+                (uid,),
+            )
+            conn.execute(
+                "UPDATE users SET balance = balance + ? WHERE user_id = ?",
+                (delta, uid),
+            )
+            conn.commit()
+            row = conn.execute(
+                "SELECT balance FROM users WHERE user_id = ?",
+                (uid,),
+            ).fetchone()
+            return int(row[0]) if row else 0
+        finally:
+            conn.close()
+
+
+def try_deduct_balance(uid: int, price: int) -> bool:
+    with db_lock:
+        conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+        try:
+            conn.execute(
+                "INSERT OR IGNORE INTO users (user_id, balance) VALUES (?, 0)",
+                (uid,),
+            )
+            cur = conn.execute(
+                "UPDATE users SET balance = balance - ? WHERE user_id = ? AND balance >= ?",
+                (price, uid, price),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+        finally:
+            conn.close()
+
+
+def get_user_count() -> int:
+    with db_lock:
+        conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+        try:
+            row = conn.execute("SELECT COUNT(*) FROM users").fetchone()
+            return int(row[0]) if row else 0
+        finally:
+            conn.close()
+
+
+def create_order(uid: int, aid: str, service: str, country: str, number: str, price: int):
+    with db_lock:
+        conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+        try:
+            conn.execute(
+                """
+                INSERT INTO orders (user_id, activation_id, service, country, number, price, status)
+                VALUES (?, ?, ?, ?, ?, ?, 'waiting')
+                """,
+                (uid, aid, service, country, number, price),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def update_order(aid: str, status: str, sms_code: str = None):
+    with db_lock:
+        conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+        try:
+            conn.execute(
+                "UPDATE orders SET status = ?, sms_code = COALESCE(?, sms_code) WHERE activation_id = ?",
+                (status, sms_code, aid),
+            )
+            conn.commit()
+        finally:
+            conn.close()
 
 
 def is_admin(uid: int) -> bool:
@@ -118,18 +260,6 @@ def api_cancel_number(aid: str):
         _call_api({"action": "setStatus", "status": "8", "id": aid})
     except Exception:
         pass
-
-
-def change_balance(uid: int, delta: int) -> int:
-    with balances_lock:
-        new_bal = user_balances.get(uid, 0) + delta
-        user_balances[uid] = new_bal
-        return new_bal
-
-
-def get_balance(uid: int) -> int:
-    with balances_lock:
-        return user_balances.get(uid, 0)
 
 
 def main_menu(uid: int = 0):
@@ -217,11 +347,10 @@ def get_welcome_text(u):
 
 
 def get_admin_text() -> str:
-    with balances_lock:
-        user_count = len(user_balances)
+    user_count = get_user_count()
     return (
         "🛠️ <b>Savitar Admin Paneli</b>\n\n"
-        f"👥 <b>Bellekteki Kullanıcı:</b> <code>{user_count}</code>\n"
+        f"👥 <b>SQLite Kullanıcı Sayısı:</b> <code>{user_count}</code>\n"
         "➕ <b>Bakiye Ekleme:</b> <code>/ekle ID MİKTAR</code>\n"
         "🏦 <b>API Bakiye Komutu:</b> <code>/apibakiye</code>\n\n"
         "<i>Not: Stok testi gerçek getNumber çağrısı atar; numara gelirse anında iptal edilir.</i>"
@@ -230,8 +359,7 @@ def get_admin_text() -> str:
 
 @bot.message_handler(commands=["start"])
 def cmd_start(m):
-    with balances_lock:
-        user_balances.setdefault(m.from_user.id, 0)
+    ensure_user(m.from_user.id)
     bot.send_message(
         m.chat.id,
         get_welcome_text(m.from_user),
@@ -288,12 +416,14 @@ def wait_sms(uid: int, cid: int, aid: str, num: str, price: int):
         time.sleep(5)
         res = api_check_sms(aid)
         if res["status"] == "received":
+            update_order(aid, "received", res["code"])
             bot.send_message(
                 cid,
                 f"✅ <b>SMS Geldi!</b>\n\n📱 Numara: <code>+{num}</code>\n🔑 Onay Kodu: <code>{res['code']}</code>",
             )
             return
         if res["status"] == "failed":
+            update_order(aid, "failed")
             change_balance(uid, price)
             bot.send_message(
                 cid,
@@ -301,6 +431,7 @@ def wait_sms(uid: int, cid: int, aid: str, num: str, price: int):
             )
             return
     api_cancel_number(aid)
+    update_order(aid, "expired_refunded")
     change_balance(uid, price)
     bot.send_message(
         cid,
@@ -324,9 +455,7 @@ def callbacks(c):
     elif d == "adm_users":
         if not is_admin(uid):
             return
-        with balances_lock:
-            cnt = len(user_balances)
-        bot.answer_callback_query(c.id, f"Kayıtlı kullanıcı: {cnt}", show_alert=True)
+        bot.answer_callback_query(c.id, f"Kayıtlı kullanıcı: {get_user_count()}", show_alert=True)
     elif d == "adm_test_srv":
         if not is_admin(uid):
             return
@@ -411,11 +540,9 @@ def callbacks(c):
         _, sk, ck = d.split("_")
         s_inf, c_inf = SERVICES[sk], COUNTRIES[ck]
         price = c_inf["price"]
-        with balances_lock:
-            if user_balances.get(uid, 0) < price:
-                bot.answer_callback_query(c.id, f"❌ Yetersiz bakiye! ({price} ⭐ gerekli)", show_alert=True)
-                return
-            user_balances[uid] -= price
+        if not try_deduct_balance(uid, price):
+            bot.answer_callback_query(c.id, f"❌ Yetersiz bakiye! ({price} ⭐ gerekli)", show_alert=True)
+            return
         bot.answer_callback_query(c.id)
         bot.edit_message_text(
             f"⏳ <b>{s_inf['name']} - {c_inf['name']}</b> numarası alınıyor...",
@@ -424,6 +551,7 @@ def callbacks(c):
         )
         res = api_buy_number(sk, c_inf["code"])
         if res["status"] == "ok":
+            create_order(uid, res["id"], sk, ck, res["number"], price)
             bot.edit_message_text(
                 f"🎉 <b>Numara Alındı!</b>\n\n📲 Platform: <b>{s_inf['name']}</b>\n🌍 Ülke: <b>{c_inf['name']}</b>\n"
                 f"📱 Numara: <code>+{res['number']}</code>\n💰 Ödenen: <b>{price} ⭐</b>\n\n⏳ SMS bekleniyor (Maksimum 10 dakika)...",
@@ -445,5 +573,6 @@ def callbacks(c):
             )
 
 
-print("Savitar No Alma Botu (Grizzly SMS + Admin Paneli) çalışmaya başladı...")
-bot.infinity_polling()﻿
+init_db()
+print("Savitar No Alma Botu (Grizzly SMS + SQLite + Admin Paneli) çalışmaya başladı...")
+bot.infinity_polling()
