@@ -1,4 +1,4 @@
-﻿import os
+import os
 import re
 import threading
 import time
@@ -6,19 +6,17 @@ import requests
 import telebot
 from telebot import types
 
-BOT_TOKEN = os.getenv(
-    "TELEGRAM_BOT_TOKEN", "8890263750:AAFXYrTz3I9I8IohXVRxYgDL6ijJrtk2Q4g"
-).strip()
+BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 ADMIN_ID = int(os.getenv("ADMIN_ID", "8788227583"))
-API_KEY = os.getenv("GRIZZLY_API_KEY", "f738145305b3511ea495637caa0bfa90").strip()
+API_KEY = os.getenv("GRIZZLY_API_KEY", "").strip()
 BASE_URL = os.getenv(
     "SMS_API_URL", "https://api.grizzlysms.com/stubs/handler_api.php"
 ).strip()
 
 if not BOT_TOKEN:
-    raise RuntimeError("TELEGRAM_BOT_TOKEN boş olamaz.")
+    raise RuntimeError("TELEGRAM_BOT_TOKEN ortam değişkeni tanımlı değil.")
 if not API_KEY:
-    raise RuntimeError("GRIZZLY_API_KEY boş olamaz.")
+    raise RuntimeError("GRIZZLY_API_KEY ortam değişkeni tanımlı değil.")
 
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 user_balances = {}
@@ -448,4 +446,4 @@ def callbacks(c):
 
 
 print("Savitar No Alma Botu (Grizzly SMS + Admin Paneli) çalışmaya başladı...")
-bot.infinity_polling()
+bot.infinity_polling()﻿
